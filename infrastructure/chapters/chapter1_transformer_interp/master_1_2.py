@@ -475,7 +475,7 @@ logits: Tensor = gpt2_small(model_description_text, return_type="logits")
 prediction = logits.argmax(dim=-1).squeeze()[:-1]
 
 # EXERCISE
-# # YOUR CODE HERE - get the model's prediction on the text
+# # YOUR CODE HERE - compare `prediction` with the true next tokens
 # END EXERCISE
 # SOLUTION
 true_tokens = gpt2_small.to_tokens(model_description_text).squeeze()[1:]
@@ -675,7 +675,7 @@ When doing interpretability, it's always good to begin by visualising your data,
 
 Let's visualize the attention pattern of all the heads in layer 0, using [Alan Cooney's CircuitsVis library](https://github.com/alan-cooney/CircuitsVis) (based on Anthropic's PySvelte library). If you did the previous set of exercises, you'll have seen this library before.
 
-We will use the function `cv.attention.attention_patterns`, which takes two important arguments:
+We will use the function `attention_patterns` (`cv.attention.attention_patterns` plus head names), which takes two important arguments:
 
 * `attention`: the attention head patterns, of shape `[n_heads, seq_len, seq_len]`. This consists of the stacked grid of attention probabilities for each head, i.e. `attention[head, d, s]` is the attention probability from destination position `d` to source position `s` in attention head `head`.
 * `tokens`: List of tokens, which should have the same length as the `seq_len` dimension of `attention`. Make sure you're not accidentally passing in a list with a dummy dimension, or that differs from `seq_len` because of the BOS token!
@@ -928,7 +928,7 @@ for layer in range(model.cfg.n_layers):
 #         attention=attention_pattern,
 #         attention_head_names=[f"L{layer}H{i}" for i in range(12)],
 #     )
-#     with open(section_dir / f"1202-{layer}.html", "w") as f:
+#     with open(section_dir / f"1202-{layer}-v2.html", "w") as f:
 #         f.write(str(html))
 # END FILTERS
 
@@ -1365,7 +1365,7 @@ r'''
 
 The characteristic pattern of induction heads is a diagonal stripe, with the diagonal offset as `seq_len-1` (because the destination token attends to the token *after* the destination token's previous occurrence).
 
-You should see that heads 4 and 10 are strongly induction-y, head 6 is very weakly induction-y, and the rest aren't.
+You should see that heads 4 and 10 are strongly induction-y, and the rest aren't (head 6's faint stripe has offset `seq_len`: it attends to the previous occurrence itself).
 
 </details>
 '''
@@ -1412,9 +1412,9 @@ def induction_attn_detector(cache: ActivationCache) -> list[str]:
     for layer in range(model.cfg.n_layers):
         for head in range(model.cfg.n_heads):
             attention_pattern = cache["pattern", layer][head]
-            # take avg of (-seq_len+1)-offset elements
             seq_len = (attention_pattern.shape[-1] - 1) // 2
-            score = attention_pattern.diagonal(-seq_len + 1).mean()
+            # avg of the (-seq_len+1)-offset diagonal, minus its 2 first-half rows (no earlier copy)
+            score = attention_pattern.diagonal(-seq_len + 1)[-seq_len:].mean()
             if score > 0.4:
                 attn_heads.append(f"{layer}.{head}")
     return attn_heads
@@ -1435,6 +1435,8 @@ r'''
 <summary>Help - I'm not sure what offset to use.</summary>
 
 The offset in your diagonal should be `-(seq_len-1)` (where `seq_len` is the length of the random tokens which you repeat twice), because the second instance of random token `T` will attend to the token **after** the first instance of `T`.
+
+Note that this diagonal has `seq_len + 2` elements, and the first 2 come from the first half of the sequence (where there's no earlier copy to attend to), so you should only average over the last `seq_len` elements.
 </details>
 '''
 
@@ -1688,6 +1690,7 @@ Your function should do the following:
 # ! FILTERS: []
 # ! TAGS: []
 
+# HIDE
 if MAIN:
     seq_len = 50
     batch_size = 10
@@ -1697,6 +1700,7 @@ if MAIN:
     # We put it on the model's device to avoid needing to move things between the GPU and CPU,
     # which can be slow.
     induction_score_store = t.zeros((model.cfg.n_layers, model.cfg.n_heads), device=model.cfg.device)
+# END HIDE
 
 
 def induction_score_hook(pattern: Float[Tensor, "batch head_index dest_pos source_pos"], hook: HookPoint):
@@ -1709,8 +1713,9 @@ def induction_score_hook(pattern: Float[Tensor, "batch head_index dest_pos sourc
     # END EXERCISE
     # SOLUTION
     # Take the diagonal of attn paid from each dest posn to src posns (seq_len-1) tokens back
-    # (This only has entries for tokens with index>=seq_len)
-    induction_stripe = pattern.diagonal(dim1=-2, dim2=-1, offset=1 - seq_len)
+    # This has seq_len + 2 entries per head: the first 2 are first-half rows (dest posns seq_len-1
+    # and seq_len), which have no earlier copy, so we keep only the last seq_len (the second half)
+    induction_stripe = pattern.diagonal(dim1=-2, dim2=-1, offset=1 - seq_len)[..., -seq_len:]
     # Get an average score per head
     induction_score = einops.reduce(induction_stripe, "batch head_index position -> head_index", "mean")
     # Store the result.
@@ -1773,10 +1778,10 @@ r'''
 To get the induction stripe, you can use:
 
 ```python
-torch.diagonal(pattern, dim1=-2, dim2=-1, offset=1-seq_len)
+torch.diagonal(pattern, dim1=-2, dim2=-1, offset=1-seq_len)[..., -seq_len:]
 ```
 
-since this returns the diagonal of each attention scores matrix, for every element in the batch and every attention head.
+since this returns the diagonal of each attention scores matrix, for every element in the batch and every attention head. The slice drops the 2 first-half rows (see the previous exercise).
 
 Once you have this, you can then take the mean over the batch and diagonal dimensions, giving you a tensor of length `n_heads`. You can then write this to the global `induction_score_store` tensor, using the `hook.layer()` method to get the correct row number.
 </details>
@@ -1785,17 +1790,7 @@ Once you have this, you can then take the mean over the batch and diagonal dimen
 <summary>Solution</summary>
 
 ```python
-def induction_score_hook(pattern: Float[Tensor, "batch head_index dest_pos source_pos"], hook: HookPoint):
-    """
-    Calculates the induction score, and stores it in the [layer, head] position of the `induction_score_store` tensor.
-    """
-    # Take the diagonal of attn paid from each dest posn to src posns (seq_len-1) tokens back
-    # (This only has entries for tokens with index>=seq_len)
-    induction_stripe = pattern.diagonal(dim1=-2, dim2=-1, offset=1 - seq_len)
-    # Get an average score per head
-    induction_score = einops.reduce(induction_stripe, "batch head_index position -> head_index", "mean")
-    # Store the result.
-    induction_score_store[hook.layer(), :] = induction_score
+SOLUTION
 ```
 
 </details>
@@ -1835,8 +1830,6 @@ r'''
 Perform the same analysis on your `gpt2_small`. You should observe that some heads, particularly in a couple of the middle layers, have high induction scores. Use CircuitsVis to plot the attention patterns for these heads when run on the repeated token sequences, and verify that they look like induction heads.
 
 Note - you can make CircuitsVis plots (and other visualisations) using hooks rather than plotting directly from the cache. For example, we've given you a hook function which will display the attention patterns at a given hook when you include it in a call to `model.run_with_hooks`. Make sure you visualize GPT-2 on tokens generated with `gpt2_small`, not the `rep_tokens` from earlier: those came from our toy model's tokenizer, which has a different BOS token and a larger vocabulary.
-
-Once you've stored your repeated tokens in `rep_tokens_batch` and found the induction heads, run the cell after the exercise to see their attention patterns (change `induction_head_layers` if you think different layers are more interesting).
 '''
 
 # ! CELL TYPE: code
@@ -1896,14 +1889,14 @@ if MAIN:
 #     height=500,
 #     return_fig=True,
 # )
-# fig.write_html(section_dir / "1206-A.html", include_plotlyjs="cdn")
+# fig.write_html(section_dir / "1206-A-v2.html", include_plotlyjs="cdn")
 
 # def save_pattern_hook(
 #     pattern: Float[Tensor, "batch head_index dest_pos source_pos"],
 #     hook: HookPoint,
 # ):
 #     html = cv.attention.attention_patterns(tokens=gpt2_small.to_str_tokens(rep_tokens_batch[0]), attention=pattern.mean(0))
-#     with open(section_dir / f"1206-B{hook.layer()}.html", "w") as f:
+#     with open(section_dir / f"1206-B{hook.layer()}-v2.html", "w") as f:
 #         f.write(str(html))
 
 # fwd_hooks = [
@@ -1916,6 +1909,14 @@ if MAIN:
 #     fwd_hooks=fwd_hooks,
 # )
 # END FILTERS
+
+# ! CELL TYPE: markdown
+# ! FILTERS: []
+# ! TAGS: []
+
+r'''
+Once you've stored your repeated tokens in `rep_tokens_batch` and found the induction heads, run the next cell to see their attention patterns. Change `induction_head_layers` to inspect other layers.
+'''
 
 # ! CELL TYPE: code
 # ! FILTERS: []
@@ -2051,7 +2052,7 @@ def logit_attribution(
 ) -> Float[Tensor, "seq-1 n_components"]:
     """
     Inputs:
-        embed: the embeddings of the tokens (i.e. token + position embeddings)
+        embed: the token embeddings (this model's positional embeddings aren't in its residual stream)
         l1_results: the outputs of the attention heads at layer 0 (with head as one of the dims)
         l2_results: the outputs of the attention heads at layer 1 (with head as one of the dims)
         W_U: the unembedding matrix
@@ -2144,7 +2145,7 @@ You should find that the most variation in the logit attribution comes from the 
 <details>
 <summary>Answer - what is special about these tokens?</summary>
 
-The tokens with very high logit attribution are the ones which are the first token in common bigrams. For instance, the highest contribution on the direct path comes from `| manip|`, because this is very likely to be followed by `|ulative|` (or presumably a different stem like `| ulation|`). `| super| -> |human|` is another example of a bigram formed when the tokenizer splits one word into multiple tokens.
+The tokens with very high logit attribution are the ones which are the first token in common bigrams. For instance, the highest contribution on the direct path comes from `| manip|`, because this is very likely to be followed by `|ulative|` (or presumably a different stem like `|ulator|`). `| super| -> |human|` is another example of a bigram formed when the tokenizer splits one word into multiple tokens.
 
 There are also examples that come from two different words, rather than a single word split by the tokenizer. These include:
 
@@ -2287,14 +2288,14 @@ The code below provides a template for performing zero-ablation on the output ve
 You need to do 2 things:
 
 1. Fill in `head_zero_ablation_hook` so that it performs zero-ablation on the head given by `head_index_to_ablate`.
-2. Fill in the missing code in the `get_ablation_scores` function (i.e. where you see the `raise NotImplementedError()` line), so that `loss_with_ablation` is computed as the loss of the model after ablating head `head` in layer `layer`.
+2. Fill in the missing code in the `get_ablation_scores` function (i.e. where you see the `raise NotImplementedError()` line): compute the loss of the model after ablating head `head` in layer `layer`, and store its increase over `loss_no_ablation` in `ablation_scores[layer, head]`.
 
 The rest of the `get_ablation_scores` function is designed to return a tensor of shape `(n_layers, n_heads)` containing the increase in loss from ablating each of these heads.
 
 A few notes about this function / tips on how to implement it:
 
 - You can create a temporary hook function by applying `functools.partial` to the `ablation_function`, fixing the head index to a particular value.
-- You can use `utils.get_act_name("z", layer)` to get the name of the hook point (to see the full diagram of named hook points and how to get the names, you can refer to the streamlit reference page, which can be found on the left hand sidebar after you navigate to the [homepage](https://learn.arena.education/chapter1_transformer_interp/)).
+- You can use `utils.get_act_name("z", layer)` to get the name of the hook point (the diagram linked above shows the named hook points).
 - See that `loss_no_ablation` is computed with the `get_log_probs` function, and that we only take the last `seq_len - 1` tokens - this is because we're dealing with sequences of length `2 * seq_len + 1` (a BOS token plus 2 repeated random sequences), and we only care about the loss on the second half of the sequence. More precisely, we drop the first token of the second half too, because it's the first repeated token, and so it can't be predicted by induction (there's nothing in the context to say the repeat is starting).
 - Note that we call `model.reset_hooks()` at the start of the function - this is a useful practice in general, to make sure you've not accidentally left in any hooks that might change your model's behaviour.
 '''
@@ -2868,7 +2869,7 @@ Below is a diagram of the induction circuit, with the heads indicated in the wei
 r'''
 ## Refresher - QK and OV circuits
 
-Before we start, a brief terminology note. I'll refer to weight matrices for a particular layer and head using superscript notation, e.g. $W_Q^{1.4}$ is the query matrix for the 4th head in layer 1, and it has shape `[d_model, d_head]` (remember that we multiply with weight matrices on the right). Similarly, attention patterns will be denoted $A^{1.4}$ (remember that these are **activations**, not parameters, since they're given by the formula $A^h = \text{softmax}(x W_{QK}^h x^T)$ (ignoring the scaling and causal mask), where $x$ is the residual stream (with shape `[seq_len, d_model]`)).
+Before we start, a brief terminology note. I'll refer to weight matrices for a particular layer and head using superscript notation, e.g. $W_Q^{1.4}$ is the query matrix for head 4 in layer 1, and it has shape `[d_model, d_head]` (remember that we multiply with weight matrices on the right). Similarly, attention patterns will be denoted $A^{1.4}$ (remember that these are **activations**, not parameters, since they're given by the formula $A^h = \text{softmax}(x W_{QK}^h x^T)$ (ignoring the scaling and causal mask), where $x$ is the residual stream (with shape `[seq_len, d_model]`)).
 
 As a shorthand, I'll often have $A$ denote the one-hot encoding of token `A` (i.e. the vector with zeros everywhere except a one at the index of `A`), so $A^T W_E$ is the embedding vector for `A`.
 
@@ -3693,7 +3694,7 @@ x W^\text{1.H}_Q &= (e + pe + \sum_{h=0}^{11} x^\text{0.h}) W^\text{1.H}_Q \\
 \end{align*}
 $$
 
-where $e$ stands for the token embedding, $pe$ for the positional embedding, and $x^\text{0.h}$ for the output of head $h$ in layer 0 (and the sum of these tensors equals the residual stream $x$). All these tensors have shape `[seq, d_model]`. So we can treat the expression above as a sum of matrix multiplications `[seq, d_model] @ [d_model, d_head] -> [seq, d_head]`.
+where $e$ stands for the token embedding, $pe$ for the positional embedding, and $x^\text{0.h}$ for the output of head $h$ in layer 0 (and the sum of these tensors equals the QK-input $x$). All these tensors have shape `[seq, d_model]`. So we can treat the expression above as a sum of matrix multiplications `[seq, d_model] @ [d_model, d_head] -> [seq, d_head]`.
 
 For ease of notation, I'll refer to the 14 inputs as $(y_0, y_1, ..., y_{13})$ rather than $(e, pe, x^\text{0.0}, ..., x^\text{0.11})$. So we have:
 
@@ -3701,7 +3702,7 @@ $$
 x W^h_Q = \sum_{i=0}^{13} y_i W^h_Q
 $$
 
-with each $y_i$ having shape `[seq, d_model]`, and the sum of $y_i$s being the full residual stream $x$. Here is a diagram to illustrate:
+with each $y_i$ having shape `[seq, d_model]`, and the sum of $y_i$s being the QK-input $x$. Here is a diagram to illustrate:
 
 <img src="https://raw.githubusercontent.com/ARENA-education/ARENA_img/main/misc/components.png" width="520">
 '''
@@ -3850,7 +3851,7 @@ if MAIN:
         #     width=800,
         #     height=400,
         #     return_fig=True,
-        # ).write_html(section_dir / f"1213-{name[0]}.html", include_plotlyjs="cdn")
+        # ).write_html(section_dir / f"1213-{name[0]}-v2.html", include_plotlyjs="cdn")
         # END FILTERS
 
 # ! CELL TYPE: markdown
@@ -3866,7 +3867,7 @@ FILTERS: st
 <div style="text-align: left"><embed src="https://arena-education.github.io/ARENA_img/misc/media-12/1213-k-v2.html" height="420" width="820"></div>
 END FILTERS
 
-You should see that the most important query components are the token and positional embeddings. The most important key components are those from $y_9$, which is $x_7$, i.e. from head `0.7`.
+You should see that the most important query components are the token and positional embeddings. The most important key components are those from $y_9$, which is $x^{0.7}$, i.e. from head `0.7`.
 
 </details>
 
@@ -4031,8 +4032,8 @@ imshow(
 # ! TAGS: [html,st-dropdown[Click to see the expected output]]
 
 r'''
-<div style="text-align: left"><embed src="https://arena-education.github.io/ARENA_img/misc/media-12/1214-A.html" width="720" height="480"></div><br>
-<div style="text-align: left"><embed src="https://arena-education.github.io/ARENA_img/misc/media-12/1214-B.html" width="720" height="480"></div>
+<div style="text-align: left"><embed src="https://arena-education.github.io/ARENA_img/misc/media-12/1214-A-v2.html" width="720" height="480"></div><br>
+<div style="text-align: left"><embed src="https://arena-education.github.io/ARENA_img/misc/media-12/1214-B-v2.html" width="720" height="480"></div>
 '''
 
 # ! CELL TYPE: markdown
@@ -4278,7 +4279,7 @@ Let's calculate this metric for all pairs of heads in layer 0 and layer 1 for ea
 
 We'll start by implementing this using plain old tensors (later on we'll see how this can be sped up using the `FactoredMatrix` class). We also won't worry about batching our calculations yet; we'll just do one matrix at a time.
 
-We've given you tensors `q_comp_scores` etc. to hold the composition scores for each of Q, K and V composition (i.e. the `[i, j]`th element of `q_comp_scores` is the Q-composition score between the output from the `i`th head in layer 0 and the input to the `j`th head in layer 1). You should complete the function `get_comp_score`, and then fill in each of these tensors.
+We've given you a dict of tensors, `composition_scores`, to hold the composition scores for each of Q, K and V composition (i.e. the `[i, j]`th element of `composition_scores["Q"]` is the Q-composition score between the output from the `i`th head in layer 0 and the input to the `j`th head in layer 1). You should complete the function `get_comp_score`, and then fill in each of these tensors.
 '''
 
 # ! CELL TYPE: code
@@ -4380,7 +4381,7 @@ r'''
 > You shouldn't spend more than ~10 minutes on this exercise.
 > ```
 
-To interpret the above graphs we need a baseline! A good one is what the scores look like at initialisation. Make a function that randomly generates a composition score 300 times and tries this. Remember to generate 4 `(d_model, d_head)` matrices, not 2 `(d_model, d_model)` matrices! This model was initialised with **Kaiming Uniform Initialisation**:
+To interpret the above graphs we need a baseline! A good one is what the scores look like at initialisation. Write a function that returns one random composition score (we'll call it 300 times). Remember to generate 4 `(d_model, d_head)` matrices, not 2 `(d_model, d_model)` matrices! This model was initialised with **Kaiming Uniform Initialisation**:
 
 ```python
 W = t.empty(shape)

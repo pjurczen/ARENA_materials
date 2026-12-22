@@ -197,6 +197,7 @@ def _ppo_train_step(
     progress: float | None,
     generator: torch.Generator | None,
 ) -> dict[str, float]:
+    start_time = time.perf_counter()
     # optional entropy schedule: if the caller reports training progress in
     # [0, 1] and an end value, interpolate the entropy coefficient linearly
     # from `entropy_coeff` (start) to `entropy_coeff_final` (end)
@@ -291,10 +292,13 @@ def _ppo_train_step(
     #   entropy  mean policy entropy
     #   kl       approximate KL between the updated policy and the one that collected the rollouts
     #   clip     fraction of probability ratios that hit the PPO clip
+    #   SPS      environment steps per second: the B*T transitions collected, over this whole train step
+    #            (rollout + update), as in [2.3]
     train_metrics = {
         "return": compute_return(rewards, discount_rate).mean().item(),
         **dict(zip(_LOSS_KEYS, means)),
     }
+    train_metrics["SPS"] = round(B * T / (time.perf_counter() - start_time))  # after .item(): the GPU work is done
     return train_metrics
 
 
@@ -805,21 +809,27 @@ class _DenseForward:
 
 class _GraphedUpdatePhase:
     def __init__(self, net, optimiser, sources, num_epochs, num_minibatches, proximity_eps, critic_coeff,
-                 max_grad_norm, grid_shape):
+                 max_grad_norm, grid_shape, loss_terms=None):
         self.net, self.optimiser = net, optimiser
         self.params = [p for p in net.parameters() if p.requires_grad]
         self.num_epochs, self.num_minibatches = num_epochs, num_minibatches
         self.proximity_eps, self.critic_coeff, self.max_grad_norm = proximity_eps, critic_coeff, max_grad_norm
         device = sources[0].device
-        self.loss_scale = None
-        dense = _DenseForward.supports(net)  # the network's forward, as dense matrices where that's faster
-        dtype = _DenseForward.dtype_for(device) if dense else None
-        if dtype == torch.float16 and not optimiser.defaults.get("fused"):
-            dense = False  # fp16 needs fused Adam, to skip a step whose (scaled) gradients overflowed
-        self.forward = _DenseForward(net, *grid_shape, device, dtype=dtype) if dense else net.policy_value
-        if dense and dtype == torch.float16:
-            self.loss_scale = _FP16_LOSS_SCALE
-            self.found_inf = torch.zeros((), device=device)
+        self.forward, self.loss_scale = None, None
+        dense, dtype = False, None  # (a custom `loss_terms` uses its own forward, and autograd)
+        if loss_terms is None:  # the pottery-shop network: its forward, as dense matrices where that's faster
+            dense = _DenseForward.supports(net)
+            dtype = _DenseForward.dtype_for(device) if dense else None
+            if dtype == torch.float16 and not optimiser.defaults.get("fused"):
+                dense = False  # fp16 needs fused Adam, to skip a step whose (scaled) gradients overflowed
+            self.forward = _DenseForward(net, *grid_shape, device, dtype=dtype) if dense else net.policy_value
+            if dense and dtype == torch.float16:
+                self.loss_scale = _FP16_LOSS_SCALE
+                self.found_inf = torch.zeros((), device=device)
+        # loss_terms(minibatch, entropy_coeff) -> (loss, terms); by default the pottery-shop PPO loss
+        self.loss_terms = loss_terms or (lambda minibatch, entropy_coeff: _ppo_loss_terms(
+            self.net, *minibatch, proximity_eps=self.proximity_eps, critic_coeff=self.critic_coeff,
+            entropy_coeff=entropy_coeff, forward=self.forward))
         self.sources = [torch.empty_like(x) for x in sources]  # the graph reads each step's experience from here
         self.entropy_coeff = torch.zeros((), device=device)
         self.sums = torch.zeros(len(_LOSS_KEYS), device=device)
@@ -870,13 +880,7 @@ class _GraphedUpdatePhase:
 
     def _update(self, minibatch):
         self.optimiser.zero_grad(set_to_none=False)
-        loss, terms = _ppo_loss_terms(
-            self.net, *minibatch,
-            proximity_eps=self.proximity_eps,
-            critic_coeff=self.critic_coeff,
-            entropy_coeff=self.entropy_coeff,
-            forward=self.forward,
-        )
+        loss, terms = self.loss_terms(minibatch, self.entropy_coeff)
         if self.loss_scale is None:
             loss.backward()
             torch.nn.utils.clip_grad_norm_(self.params, self.max_grad_norm, foreach=True)
@@ -919,7 +923,7 @@ class _GraphedUpdatePhase:
 
 
 def _get_graphed_update(net, optimiser, sources, num_epochs, num_minibatches,
-                        proximity_eps, critic_coeff, max_grad_norm, grid_shape):
+                        proximity_eps, critic_coeff, max_grad_norm, grid_shape, loss_terms=None):
     """The cached CUDA-graphed update phase for this configuration, or None to use the eager loop."""
     global _GRAPH_DISABLED, _GRAPH_FAILURES
     if _GRAPH_DISABLED:
@@ -948,7 +952,7 @@ def _get_graphed_update(net, optimiser, sources, num_epochs, num_minibatches,
     if key not in cache:
         try:
             cache[key] = _GraphedUpdatePhase(net, optimiser, sources, num_epochs, num_minibatches,
-                                             proximity_eps, critic_coeff, max_grad_norm, grid_shape)
+                                             proximity_eps, critic_coeff, max_grad_norm, grid_shape, loss_terms)
         except Exception as e:  # noqa: BLE001 - a capture problem => eager updates this step, retry next step
             _GRAPH_FAILURES += 1
             _GRAPH_DISABLED = _GRAPH_FAILURES >= 3
@@ -1024,9 +1028,12 @@ def train_agent(
     progress: bool = True,
     video_every: int | str | None = "loop",
     device: torch.device | str | None = None,
+    **ppo_kwargs,
 ) -> ActorCriticNetwork:
     """
     Train `net` with PPO in a single environment `env` (`ppo_train_step` in a loop), and return it.
+
+    Extra keyword arguments go to `ppo_train_step` (e.g. `num_epochs=1, num_minibatches=1`, `entropy_coeff`).
 
     liveplot, progress: show the live training curves / the progress bar (each can be turned off).
     video_every: when to show a looping animation of a few rollouts of the current policy below the plot (only
@@ -1040,7 +1047,7 @@ def train_agent(
     def train_step(net, optimiser, generator):
         return ppo_train_step(
             net=net, env=env, reward_fn=reward_fn, optimiser=optimiser,
-            discount_rate=discount_rate, generator=generator,
+            discount_rate=discount_rate, generator=generator, **ppo_kwargs,
         )
 
     return _train_loop(
@@ -1062,11 +1069,12 @@ def train_agent_multienv(
     progress: bool = True,
     video_every: int | str | None = "loop",
     device: torch.device | str | None = None,
+    **ppo_kwargs,
 ) -> ActorCriticNetwork:
     """
     Like `train_agent`, but every training step samples a fresh batch of `num_envs` environments from the
     procedural generator `gen` (`ppo_train_step_multienv` in a loop). Videos show rollouts in a few freshly
-    generated environments.
+    generated environments. Extra keyword arguments go to `ppo_train_step_multienv`.
     """
     device = _resolve_device(device)
 
@@ -1074,7 +1082,7 @@ def train_agent_multienv(
         envs = gen(num_envs=num_envs, generator=generator).to(device)
         return ppo_train_step_multienv(
             net=net, envs=envs, reward_fn=reward_fn, optimiser=optimiser,
-            discount_rate=discount_rate, generator=generator,
+            discount_rate=discount_rate, generator=generator, **ppo_kwargs,
         )
 
     return _train_loop(

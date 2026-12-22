@@ -2,8 +2,8 @@
 Code shared across ARENA chapters. `setup(day)` (here) is the first thing every notebook runs; `arena_lib.testing` has
 the test helpers, `arena_lib.plot` the general plotly helpers, `arena_lib.plotly` more specific plotly plots,
 `arena_lib.circuits_vis` CircuitsVis helpers, `arena_lib.quant` loads models with quantized weights,
-`arena_lib.huggingface` has helpers for HuggingFace models (`forward_to_layer`) and `arena_lib.colab` has Colab's
-"Follow running cell" button.
+`arena_lib.huggingface` has helpers for HuggingFace models (`forward_to_layer`), `arena_lib.optim` has the `Muon`
+optimizer and `arena_lib.colab` has Colab's "Follow running cell" button.
 
 This file only uses the standard library (plus PyYAML, and python-dotenv if it's installed): on Colab (or for a
 notebook outside a clone of the repo) the notebook downloads it on its own, before anything else exists, and `setup`
@@ -18,7 +18,10 @@ REPO = "ARENA-education/ARENA_materials"
 IN_COLAB = "google.colab" in sys.modules
 PACKAGES = "arena_lib/day_packages.generated.json"  # day -> package names (generated from the day's imports)
 CONFIG = "infrastructure/core/config.yaml"  # day -> its exercise folder
-SYSTEM_REQUIREMENTS = "infrastructure/core/system_requirements.yaml"  # day -> its API keys
+SYSTEM_REQUIREMENTS = "infrastructure/core/system_requirements.yaml"  # day -> its API keys, GPU needs and API models
+OPENROUTER_MODELS = "https://openrouter.ai/api/v1/models"  # public, no key: every model OpenRouter serves (~1 MB)
+MODEL_CHECK_TIMEOUT = 5  # seconds setup() waits for OpenRouter's model list before warning that it couldn't check
+MODEL_EXPIRY_WARN_DAYS = 45  # warn this many days before OpenRouter's announced end date for a model (as the errata-bot's weekly check does)
 FILES = (PACKAGES, CONFIG, SYSTEM_REQUIREMENTS, "requirements.txt")  # also fetched with a chapter's exercises
 ENV_TEMPLATE = ".env.example"  # copied to .env (which git ignores) for the student to fill in their keys
 CHAPTERS = {
@@ -84,6 +87,12 @@ def setup(day: str, ref: str | None = None):
       older place for it), then on Colab the day's keys from Colab's secrets, re-read on every run and beating values
       already set (so re-running picks up a fixed key). If a key the day requires (per `system_requirements.yaml`) is
       still missing, it warns (not fails) with how to add it. Silent if all are there.
+    - If the day can't run without a GPU (`gpu: mandatory` or `big` in `system_requirements.yaml`) and there's none, warns,
+      saying (on Colab) how to switch to a GPU runtime. Colab opens notebooks on a CPU runtime.
+    - If the day calls models through an API (`models:` in `system_requirements.yaml`), asks OpenRouter's public model
+      list (one request, no key, free) whether each is still served, and warns about any that isn't, or that OpenRouter
+      will stop serving within `MODEL_EXPIRY_WARN_DAYS`. Silent if they're all fine, or if OpenRouter can't be reached.
+      Set `ARENA_SKIP_MODEL_CHECK=1` to skip it.
     - On Colab, also installs the packages the day imports that Colab doesn't already have. They're listed in
       `arena_lib/day_packages.generated.json` (generated from the day's imports), at the versions in
       `requirements.txt`. Last, it shows the "Follow running cell" button (`arena_lib.colab`) under the cell.
@@ -123,7 +132,7 @@ def setup(day: str, ref: str | None = None):
     packages = json.loads((root / PACKAGES).read_text())[day]
     if in_colab:
         _install(_requirement_specs(root / "requirements.txt", packages))
-    # Colab-only extras (gen_days.py's EXTRA, e.g. [3.3]'s pyngrok) have no requirements.txt line, so aren't checked
+    # An extra in gen_days.py's EXTRA with no requirements.txt line (none today) is Colab-only, so isn't checked
     else:
         try:
             if problems := _version_problems(_requirement_specs(root / "requirements.txt", packages, listed_only=True)):
@@ -131,16 +140,16 @@ def setup(day: str, ref: str | None = None):
         except Exception:  # noqa: BLE001, S110 - only a warning: never let checking stop the notebook
             pass
     entry = yaml.safe_load((root / SYSTEM_REQUIREMENTS).read_text()).get(day) or {}
+    _warn_if_no_gpu(day, entry, in_colab)
     keys = [k for k in entry.get("keys", []) if isinstance(k, dict) and k.get("env")]
-    # .env files in the folders above count too (e.g. the main checkout's, for a worktree inside it): farthest first
-    parent_env_files = [f for p in reversed(root.parents) for f in (p / ".env", p / chapter / "exercises" / ".env")]
     _load_keys(
         keys,
         env_file=root / ".env",
         old_env_file=exercises_dir / ".env",
         in_colab=in_colab,
-        parent_env_files=parent_env_files,
+        parent_env_files=_parent_env_files(root, chapter),
     )
+    _warn_if_models_gone(day, entry)
     if in_colab:
         from arena_lib.colab import follow_button
 
@@ -334,11 +343,27 @@ def _warn_version_problems(problems: list[str], day: str, root) -> None:
     print("\n".join(lines), file=sys.stderr)
 
 
+def _parent_env_files(root, chapter: str) -> list:
+    """
+    The .env files of the checkouts of this repo that `root` sits inside, farthest first: a git worktree inside the
+    main checkout (`ARENA_3.0/worktrees/<branch>`) has no keys of its own, and gets the main checkout's.
+
+    Only a folder that is itself a checkout of the course counts. A `.env` that happens to be in some other folder
+    above (`~/.env`, another project's) is not ours to load: every variable in it would go into the environment, over
+    what the shell exported, so it could swap in another account's key or change `PATH` or `HF_ENDPOINT`.
+    """
+
+    def is_checkout(p) -> bool:  # of any age: the main checkout may be on a branch from before arena_lib existed
+        return (p / chapter / "exercises").is_dir() and (p / "infrastructure").is_dir() and (p / "requirements.txt").is_file()
+
+    return [f for p in reversed(root.parents) if is_checkout(p) for f in (p / ".env", p / chapter / "exercises" / ".env")]
+
+
 def _load_keys(keys: list[dict], env_file, old_env_file, in_colab: bool, parent_env_files=()) -> None:
     """
     Load API keys into the environment: all of `parent_env_files`, `env_file` and `old_env_file` (those that exist, in
-    that order, so a later file's value wins; `parent_env_files` are the .env files in the folders above the repo,
-    farthest first, so a git worktree inside the main checkout picks up the main checkout's keys), then on Colab each of
+    that order, so a later file's value wins; `parent_env_files` are the .env files of the checkouts this one sits
+    inside (see `_parent_env_files`), so a git worktree inside the main checkout picks up the main checkout's keys), then on Colab each of
     `keys` (`system_requirements.yaml` entries with an `env`) from Colab's secrets. Each source is re-read on every run
     and beats a value already set, so a key the student just fixed replaces a stale one when they re-run the cell.
     Empty values, and the template's dummy ones (ending in "..."), are skipped. Outside Colab, a day with keys first
@@ -410,6 +435,142 @@ def _load_keys(keys: list[dict], env_file, old_env_file, in_colab: bool, parent_
         + "\n".join(lines)
         + f"\n{how} Then RE-RUN THIS CELL.\n"
         "You can carry on until then, but cells that need the key will fail.\n"
+    )
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")  # warn on every re-run, not just the first
+        warnings.warn(message, stacklevel=3)
+
+
+def _has_gpu() -> bool:
+    """Whether there's a GPU the day can use: an NVIDIA one, or an Apple Silicon Mac's (the days fall back to MPS)."""
+    # No `import torch` here: it takes seconds, and [2.4.2] sets PYTORCH_CUDA_ALLOC_CONF before its own import
+    if torch := sys.modules.get("torch"):
+        try:
+            return torch.cuda.is_available() or torch.backends.mps.is_available()
+        except Exception:  # noqa: BLE001 - only a warning: never let checking stop the notebook
+            return True
+    import platform
+    import shutil
+    import subprocess
+
+    if sys.platform == "darwin" and platform.machine() == "arm64":
+        return True
+    if os.path.exists("/dev/nvidia0"):  # the driver's device node: there even in a container without nvidia-smi
+        return True
+    smi = shutil.which("nvidia-smi")
+    if smi is None:
+        return False
+    # nvidia-smi being installed doesn't mean a GPU is attached: ask it (it exits non-zero when it finds none)
+    try:
+        return subprocess.run([smi, "-L"], capture_output=True, timeout=10).returncode == 0
+    except Exception:  # noqa: BLE001 - can't tell (e.g. it hung): don't warn
+        return True
+
+
+def _warn_if_no_gpu(day: str, entry: dict, in_colab: bool) -> None:
+    """Warn if day `day` needs a GPU (its `system_requirements.yaml` entry says `gpu: mandatory` or `big`) and there's none.
+    Without the warning, such a day fails several cells later, e.g. running out of memory loading a model.
+    A real warning (like the one for a missing API key), not a print: it points at the notebook's `setup` line, and
+    tools that collect or filter warnings see it."""
+    if entry.get("gpu") not in ("mandatory", "big") or _has_gpu():
+        return
+    if in_colab:
+        how = (
+            "On Colab: Runtime → Change runtime type → pick a GPU (the System Requirements dropdown says which), then "
+            "run the notebook again from the top."
+        )
+    else:
+        how = "Run it on a machine with an NVIDIA GPU (see the System Requirements dropdown)."
+    import warnings
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")  # warn on every re-run, not just the first
+        warnings.warn(f"[{day}] needs a GPU, and this runtime doesn't have one. {how}", stacklevel=3)
+
+
+def _openrouter_models(timeout: float = MODEL_CHECK_TIMEOUT) -> dict[str, dict]:
+    """OpenRouter's model list as {id: entry}. A model that no provider serves any more is not in the list. An entry's
+    `expiration_date` is set once OpenRouter has announced the date it stops serving the model. Raises if the list
+    can't be fetched or read: e.g. TimeoutError, urllib.error.URLError (offline, blocked), ValueError (not JSON)."""
+    import json
+    import urllib.request
+
+    req = urllib.request.Request(OPENROUTER_MODELS, headers={"User-Agent": "arena_lib setup (model check)"})
+    with urllib.request.urlopen(req, timeout=timeout) as resp:
+        data = json.loads(resp.read(), strict=False)["data"]  # descriptions can hold raw control characters
+    models = {}
+    for m in data:
+        models[m["id"]] = m
+        if m.get("canonical_slug"):  # a dated id, e.g. openai/gpt-4o-mini-2024-07-18
+            models.setdefault(m["canonical_slug"], m)
+    return models
+
+
+def _models_going_away(
+    models: list[str], served: dict[str, dict], warn_days: int = MODEL_EXPIRY_WARN_DAYS
+) -> tuple[list[str], list[tuple[str, str]]]:
+    """Split `models` (OpenRouter ids) into the ones OpenRouter no longer serves (not in `served`, its model list from
+    `_openrouter_models`) and the ones it will stop serving within `warn_days`, as (id, end date). Used by setup()'s
+    warning. The errata-bot's weekly check of every day's list (its model_watch.py) uses the same rule."""
+    import datetime as dt
+
+    today = dt.datetime.now(dt.UTC).date()
+    gone, ending = [], []
+    for model in models:
+        if model not in served:
+            gone.append(model)
+        elif expires := served[model].get("expiration_date"):
+            try:
+                end = dt.date.fromisoformat(expires[:10])
+            except ValueError:  # can't tell: don't warn
+                continue
+            if (end - today).days <= warn_days:
+                ending.append((model, str(end)))
+    return gone, ending
+
+
+def _warn_if_models_gone(day: str, entry: dict) -> None:
+    """Warn if a model day `day` calls (its `system_requirements.yaml` entry's `models`) is no longer served on
+    OpenRouter, or will stop being served within MODEL_EXPIRY_WARN_DAYS. Without the warning, the day runs until the
+    first cell that calls it, which then fails with a 404 (or, inside an eval, logs errors instead of answers).
+    If OpenRouter's model list can't be fetched (it timed out, or there's no connection), warns that it couldn't check.
+    Never raises: it's only a warning, so it must not stop the notebook."""
+    import warnings
+
+    if not entry.get("models") or os.environ.get("ARENA_SKIP_MODEL_CHECK"):
+        return
+    try:
+        served = _openrouter_models()
+    except Exception as e:  # noqa: BLE001 - only a warning: never let checking stop the notebook
+        timed_out = isinstance(e, TimeoutError) or isinstance(getattr(e, "reason", None), TimeoutError)
+        why = (f"OpenRouter didn't answer within {MODEL_CHECK_TIMEOUT} seconds" if timed_out
+               else f"couldn't fetch OpenRouter's model list ({type(e).__name__}: {e})")
+        with warnings.catch_warnings():
+            warnings.simplefilter("always")
+            warnings.warn(
+                f"[{day}] Couldn't check whether the models this day uses are still served: {why}. "
+                f"The day calls {', '.join(entry['models'])}. If a cell that calls "
+                f"{'it' if len(entry['models']) == 1 else 'one'} fails with a 404 or 'No endpoints found', the model "
+                "has been retired: see https://openrouter.ai/models. "
+                "Re-run this cell to check again.",
+                stacklevel=3,
+            )
+        return
+    gone, ending = _models_going_away(entry["models"], served)
+    ending = [f"{model} (on {date})" for model, date in ending]
+    if not (gone or ending):
+        return
+    lines = []
+    if gone:
+        lines.append(f"OpenRouter no longer serves: {', '.join(gone)}. Cells that call {'it' if len(gone) == 1 else 'them'} will fail.")
+    if ending:
+        lines.append(f"OpenRouter will stop serving: {', '.join(ending)}.")
+    message = (
+        f"[{day}] uses models that are going away.\n"
+        + "\n".join(lines)
+        + "\nFirst get the latest version of the materials (`git pull`, or re-open the notebook from the course site), "
+        "which may already have replaced them. Otherwise, search the notebook for each id and change it to a model that "
+        "is served (https://openrouter.ai/models); expected outputs and costs in the text may then differ."
     )
     with warnings.catch_warnings():
         warnings.simplefilter("always")  # warn on every re-run, not just the first
